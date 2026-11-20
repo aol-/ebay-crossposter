@@ -1,0 +1,6 @@
+.env
+__pycache__/
+*.pyc
+*state*.json
+dist/
+*.tar.gz

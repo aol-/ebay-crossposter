@@ -1,0 +1,16 @@
+{
+  "title": "Example Item Title (Max 80 Characters)",
+  "description": "Clean description copied from Facebook Marketplace. Include model number, condition notes, accessories included, and pickup/shipping details.",
+  "price": 125.00,
+  "condition": "USED_EXCELLENT",
+  "condition_description": "Lightly used, tested and working cleanly.",
+  "category_id": "",
+  "quantity": 1,
+  "photos": [
+    "./photos/front.jpg",
+    "./photos/back.jpg"
+  ],
+  "aspects": {
+    "Brand": ["Unbranded"]
+  }
+}
