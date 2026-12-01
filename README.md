@@ -41,6 +41,22 @@ python3 ebay_crosspost.py post --file my_item.json --draft-only
 python3 ebay_crosspost.py post --file my_item.json
 ```
 
+## Managing Active Listings & Automated Price Drops
+
+`ebay_crosspost.py` automatically detects whether a live listing is managed by the **Sell Inventory REST API** (`PUT /sell/inventory/v1/offer/{offerId}`) or legacy **Trading XML API** (`ReviseFixedPriceItem`), preventing eBay error `25713` (*"Inventory-based listing management is not currently supported by this tool"*):
+
+```bash
+# List active listings with API management mode (INVENTORY vs TRADING):
+python3 ebay_crosspost.py list
+
+# Update a live listing's price (auto-routes Inventory API vs Trading API):
+python3 ebay_crosspost.py revise-price 123456789012 39.99
+
+# Preview or apply scheduled percentage price drops:
+python3 ebay_crosspost.py auto-drop --state-file price_drop.example.json
+python3 ebay_crosspost.py auto-drop --state-file my_drops.json --apply
+```
+
 ## License
 
 GPL-3.0-or-later

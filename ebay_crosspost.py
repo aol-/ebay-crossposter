@@ -18,6 +18,7 @@ License: GPL-3.0-or-later
 """
 
 import os
+import re
 import sys
 import json
 import uuid
@@ -27,6 +28,8 @@ import mimetypes
 import urllib.parse
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from pathlib import Path
 
 OAUTH_SCOPES = [
@@ -501,6 +504,212 @@ def cmd_post(args) -> None:
         print(f"Live URL: {ep['itm_web']}/{listing_id}\n")
 
 
+def trading_api_call(call_name: str, xml_body: str, token: str, sandbox: bool = False) -> ET.Element:
+    ep = endpoints(sandbox)
+    url = "https://api.sandbox.ebay.com/ws/api.dll" if sandbox else f"{ep['api']}/ws/api.dll"
+    req = urllib.request.Request(
+        url,
+        data=xml_body.encode("utf-8"),
+        headers={
+            "X-EBAY-API-SITEID": "0",
+            "X-EBAY-API-COMPATIBILITY-LEVEL": "1271",
+            "X-EBAY-API-CALL-NAME": call_name,
+            "X-EBAY-API-IAF-TOKEN": token,
+            "Content-Type": "text/xml; charset=utf-8",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+    return ET.fromstring(raw)
+
+
+def _build_offer_put_payload(managed_offer: dict, price: float) -> dict:
+    raw_pol = dict(managed_offer.get("listingPolicies") or {})
+    clean_pol = {
+        k: str(raw_pol[k]).strip()
+        for k in ("fulfillmentPolicyId", "paymentPolicyId", "returnPolicyId")
+        if raw_pol.get(k)
+    }
+    payload = {
+        "availableQuantity": int(managed_offer.get("availableQuantity") or 1),
+        "categoryId": str(managed_offer.get("categoryId") or ""),
+        "listingDescription": str(managed_offer.get("listingDescription") or ""),
+        "listingPolicies": clean_pol,
+        "pricingSummary": {"price": {"value": f"{float(price):.2f}", "currency": "USD"}},
+        "merchantLocationKey": str(
+            managed_offer.get("merchantLocationKey")
+            or os.getenv("EBAY_MERCHANT_LOCATION_KEY", "").strip()
+        ),
+    }
+    if managed_offer.get("listingDuration"):
+        payload["listingDuration"] = managed_offer["listingDuration"]
+    if "hideBuyerDetails" in managed_offer:
+        payload["hideBuyerDetails"] = bool(managed_offer["hideBuyerDetails"])
+    return payload
+
+
+def resolve_inventory_offer_for_item(token: str, item_id: str, sandbox: bool = False, sku_hint: str = "") -> dict | None:
+    """Resolves the Sell Inventory API offer for an active eBay listing ID, if Inventory-managed."""
+    ep = endpoints(sandbox)
+    auth_h = {"Authorization": f"Bearer {token}", "Accept": "application/json", "Content-Language": "en-US"}
+    sku = str(sku_hint or "").strip()
+
+    if not sku:
+        try:
+            xml_body = f"""<?xml version="1.0" encoding="utf-8"?>
+<GetItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <ItemID>{item_id}</ItemID>
+  <OutputSelector>Item.SKU</OutputSelector>
+</GetItemRequest>"""
+            root = trading_api_call("GetItem", xml_body, token, sandbox=sandbox)
+            ns = {"e": "urn:ebay:apis:eBLBaseComponents"}
+            sku = (root.findtext(".//e:Item/e:SKU", "", ns) or "").strip()
+        except Exception:
+            sku = ""
+
+    def _find_offer_by_sku(target_sku: str) -> dict | None:
+        if not target_sku:
+            return None
+        try:
+            _, _, offers_res = http_json(
+                "GET",
+                f"{ep['api']}/sell/inventory/v1/offer?sku={urllib.parse.quote(target_sku)}",
+                headers=auth_h,
+            )
+            for off in (offers_res.get("offers") or []):
+                if str((off.get("listing") or {}).get("listingId") or "") == str(item_id):
+                    return off
+        except Exception:
+            pass
+        return None
+
+    found = _find_offer_by_sku(sku)
+    if not found:
+        try:
+            _, _, inv_res = http_json(
+                "GET",
+                f"{ep['api']}/sell/inventory/v1/inventory_item?limit=100",
+                headers=auth_h,
+            )
+            for inv in (inv_res.get("inventoryItems") or []):
+                cand_sku = str(inv.get("sku") or "").strip()
+                if not cand_sku or cand_sku == sku:
+                    continue
+                found = _find_offer_by_sku(cand_sku)
+                if found:
+                    break
+        except Exception:
+            pass
+    return found
+
+
+def revise_listing_price(token: str, item_id: str, new_price: float, sandbox: bool = False) -> str:
+    """Revises a live listing's price via Sell Inventory API (if SKU-managed) or Trading API."""
+    if not re.fullmatch(r"\d{6,20}", str(item_id)):
+        raise ValueError(f"Invalid eBay ItemID: {item_id}")
+    price_val = round(float(new_price), 2)
+    if price_val < 0.99:
+        raise ValueError("Price must be at least $0.99")
+
+    ep = endpoints(sandbox)
+    auth_h = {"Authorization": f"Bearer {token}", "Accept": "application/json", "Content-Language": "en-US"}
+    managed_offer = resolve_inventory_offer_for_item(token, str(item_id), sandbox=sandbox)
+    if managed_offer and managed_offer.get("offerId"):
+        offer_id = str(managed_offer["offerId"])
+        offer_payload = _build_offer_put_payload(managed_offer, price=price_val)
+        http_json(
+            "PUT",
+            f"{ep['api']}/sell/inventory/v1/offer/{urllib.parse.quote(offer_id)}",
+            headers=auth_h,
+            body=offer_payload,
+        )
+        return "inventory_api"
+
+    xml_body = f"""<?xml version="1.0" encoding="utf-8"?>
+<ReviseFixedPriceItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <Item>
+    <ItemID>{item_id}</ItemID>
+    <StartPrice>{price_val:.2f}</StartPrice>
+  </Item>
+</ReviseFixedPriceItemRequest>"""
+    root = trading_api_call("ReviseFixedPriceItem", xml_body, token, sandbox=sandbox)
+    ns = {"e": "urn:ebay:apis:eBLBaseComponents"}
+    ack = root.findtext("e:Ack", "", ns)
+    if ack not in ("Success", "Warning"):
+        err = root.findtext(".//e:Errors/e:LongMessage", "ReviseFixedPriceItem failed", ns)
+        raise RuntimeError(err)
+    return "trading_api"
+
+
+def cmd_list(args) -> None:
+    token = refresh_access_token(args.sandbox)
+    xml_body = """<?xml version="1.0" encoding="utf-8"?>
+<GetMyeBaySellingRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <ActiveList>
+    <Include>true</Include>
+    <Pagination><EntriesPerPage>50</EntriesPerPage><PageNumber>1</PageNumber></Pagination>
+  </ActiveList>
+  <OutputSelector>ActiveList.ItemArray.Item.ItemID</OutputSelector>
+  <OutputSelector>ActiveList.ItemArray.Item.SKU</OutputSelector>
+  <OutputSelector>ActiveList.ItemArray.Item.Title</OutputSelector>
+  <OutputSelector>ActiveList.ItemArray.Item.SellingStatus.CurrentPrice</OutputSelector>
+  <OutputSelector>ActiveList.ItemArray.Item.QuantityAvailable</OutputSelector>
+  <OutputSelector>ActiveList.ItemArray.Item.WatchCount</OutputSelector>
+</GetMyeBaySellingRequest>"""
+    root = trading_api_call("GetMyeBaySelling", xml_body, token, sandbox=args.sandbox)
+    ns = {"e": "urn:ebay:apis:eBLBaseComponents"}
+    items = root.findall(".//e:ActiveList/e:ItemArray/e:Item", ns)
+    print(f"\nActive eBay Listings ({len(items)}):\n")
+    for it in items:
+        iid = it.findtext("e:ItemID", "", ns)
+        sku = (it.findtext("e:SKU", "", ns) or "").strip()
+        px = float(it.findtext("e:SellingStatus/e:CurrentPrice", "0", ns) or 0)
+        qty = int(it.findtext("e:QuantityAvailable", "1", ns) or 1)
+        watches = int(it.findtext("e:WatchCount", "0", ns) or 0)
+        title = it.findtext("e:Title", "", ns)
+        mode = f"INVENTORY ({sku})" if sku else "TRADING"
+        print(f"  [{iid}] ${px:7.2f} | qty={qty} | watchers={watches} | {mode} | {title}")
+
+
+def cmd_revise_price(args) -> None:
+    token = refresh_access_token(args.sandbox)
+    mode = revise_listing_price(token, args.item_id, args.price, sandbox=args.sandbox)
+    print(f"[OK] Updated listing {args.item_id} -> ${float(args.price):.2f} via {mode}")
+
+
+def cmd_auto_drop(args) -> None:
+    state_path = Path(args.state_file)
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    pct = float(state.get("drop_pct", 0.05))
+    round_whole = bool(state.get("round_to_whole_dollar", False))
+    token = None if not args.apply else refresh_access_token(args.sandbox)
+
+    changed = False
+    for it in state.get("items", []):
+        if not it.get("active", True):
+            continue
+        cur = float(it["current_price"])
+        floor_px = float(it.get("min_floor_price", 1.0))
+        raw_next = cur * (1.0 - pct)
+        nxt = float(round(raw_next)) if round_whole else round(raw_next, 2)
+        nxt = max(floor_px, nxt)
+        if nxt >= cur:
+            print(f"[SKIP] {it.get('ebay_id')} ({it.get('name')}): at floor ${cur:.2f}")
+            continue
+        if not args.apply:
+            print(f"[DRY-RUN] {it.get('ebay_id')} ({it.get('name')}): ${cur:.2f} -> ${nxt:.2f}")
+            continue
+        mode = revise_listing_price(token, str(it["ebay_id"]), nxt, sandbox=args.sandbox)
+        it["current_price"] = nxt
+        changed = True
+        print(f"[DROPPED] {it.get('ebay_id')} ({it.get('name')}): ${cur:.2f} -> ${nxt:.2f} ({mode})")
+
+    if args.apply and changed:
+        state["last_drop_date"] = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Cross-post listings to eBay via official Sell Inventory + Media REST APIs")
     parser.add_argument("--env-file", default=".env", help="Path to .env file (default: .env)")
@@ -547,6 +756,19 @@ def main() -> None:
     p_post.add_argument("--draft-only", action="store_true", help="Create staged offer without publishing live")
     p_post.add_argument("--dry-run", action="store_true", help="Validate & print JSON payloads without calling eBay")
     p_post.set_defaults(func=cmd_post)
+
+    p_list = sub.add_parser("list", help="List active eBay listings with Inventory/Trading API mode")
+    p_list.set_defaults(func=cmd_list)
+
+    p_rev = sub.add_parser("revise-price", help="Update live listing price (auto-routes Inventory API vs Trading API)")
+    p_rev.add_argument("item_id", help="eBay ItemID")
+    p_rev.add_argument("price", type=float, help="New fixed price (USD)")
+    p_rev.set_defaults(func=cmd_revise_price)
+
+    p_drop = sub.add_parser("auto-drop", help="Run scheduled percentage price drops from a state JSON file")
+    p_drop.add_argument("--state-file", required=True, help="Path to price drop state JSON (see price_drop.example.json)")
+    p_drop.add_argument("--apply", action="store_true", help="Apply live price revisions (default: dry-run)")
+    p_drop.set_defaults(func=cmd_auto_drop)
 
     args = parser.parse_args()
     load_dotenv(Path(args.env_file))

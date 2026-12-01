@@ -1,0 +1,15 @@
+{
+  "drop_pct": 0.05,
+  "interval_days": 1,
+  "round_to_whole_dollar": false,
+  "items": [
+    {
+      "name": "Example Vintage Desk Lamp",
+      "ebay_id": "123456789012",
+      "start_price": 80.00,
+      "current_price": 80.00,
+      "min_floor_price": 40.00,
+      "active": true
+    }
+  ]
+}
