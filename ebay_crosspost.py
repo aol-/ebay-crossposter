@@ -20,16 +20,23 @@ License: GPL-3.0-or-later
 import os
 import re
 import sys
+import csv
 import json
 import uuid
+import html as html_mod
+import email
+import email.utils
 import base64
+import struct
+import hashlib
 import argparse
 import mimetypes
+import concurrent.futures
 import urllib.parse
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 OAUTH_SCOPES = [
@@ -54,6 +61,23 @@ VALID_CONDITIONS = {
     "USED_GOOD",
     "USED_ACCEPTABLE",
     "FOR_PARTS_OR_NOT_WORKING",
+}
+
+CONDITION_ID_TO_ENUM = {
+    "1000": "NEW",
+    "1500": "NEW_OTHER",
+    "1750": "NEW_WITH_DEFECTS",
+    "2000": "CERTIFIED_REFURBISHED",
+    "2010": "EXCELLENT_REFURBISHED",
+    "2020": "VERY_GOOD_REFURBISHED",
+    "2030": "GOOD_REFURBISHED",
+    "2500": "SELLER_REFURBISHED",
+    "2750": "LIKE_NEW",
+    "3000": "USED_EXCELLENT",
+    "4000": "USED_VERY_GOOD",
+    "5000": "USED_GOOD",
+    "6000": "USED_ACCEPTABLE",
+    "7000": "FOR_PARTS_OR_NOT_WORKING",
 }
 
 
@@ -710,6 +734,572 @@ def cmd_auto_drop(args) -> None:
         state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
 
 
+def _extract_ebayimg_hash(url: str) -> str | None:
+    u = html_mod.unescape(str(url or "")).strip()
+    if not u:
+        return None
+    if "imageUrl=" in u:
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(u).query)
+        if qs.get("imageUrl"):
+            u = urllib.parse.unquote(qs["imageUrl"][0])
+    if "/thumbs/images/g/" in u and "s-l115" in u:
+        return None
+    if "$_0.PNG" in u.upper():
+        return None
+    m_b64 = re.search(r"/00/s/([A-Za-z0-9+/=_-]+)/z/([A-Za-z0-9~_-]+)/", u)
+    if m_b64:
+        b64_dim, img_hash = m_b64.group(1), m_b64.group(2)
+        try:
+            pad = "=" * ((4 - len(b64_dim) % 4) % 4)
+            dim_s = base64.b64decode(b64_dim + pad).decode("ascii", errors="ignore").upper()
+            dm = re.match(r"^(\d+)X(\d+)$", dim_s)
+            if dm and (int(dm.group(1)) < 100 or int(dm.group(2)) < 100):
+                return None
+        except Exception:
+            pass
+        if len(img_hash) >= 12:
+            return img_hash
+    m_g = re.search(r"ebayimg\.com/(?:thumbs/)?images/g/([A-Za-z0-9~_-]+)/", u)
+    if m_g and len(m_g.group(1)) >= 12:
+        return m_g.group(1)
+    return None
+
+
+def _detect_image_dims(data: bytes) -> tuple[str | None, int, int]:
+    if len(data) < 24:
+        return None, 0, 0
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        w, h = struct.unpack(">II", data[16:24])
+        return "png", w, h
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        w, h = struct.unpack("<HH", data[6:10])
+        return "gif", w, h
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp", 500, 500
+    if data[:2] == b"\xff\xd8":
+        i, n = 2, len(data)
+        while i + 4 < n:
+            if data[i] != 0xFF:
+                i += 1
+                continue
+            while i < n and data[i] == 0xFF:
+                i += 1
+            if i >= n:
+                break
+            marker = data[i]
+            i += 1
+            if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                continue
+            if i + 2 > n:
+                break
+            seglen = struct.unpack(">H", data[i : i + 2])[0]
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                if i + 7 <= n:
+                    h, w = struct.unpack(">HH", data[i + 3 : i + 7])
+                    return "jpg", w, h
+                break
+            if seglen < 2:
+                break
+            i += seglen
+        return "jpg", 500, 500
+    return None, 0, 0
+
+
+def _html_to_plain(raw_html: str) -> str:
+    txt = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", str(raw_html or ""))
+    txt = re.sub(r"(?i)<br\s*/?>", "\n", txt)
+    txt = re.sub(r"(?i)</(?:p|div|h[1-6]|tr|section|article|table)>", "\n", txt)
+    txt = re.sub(r"(?i)<li[^>]*>", "\n- ", txt)
+    txt = re.sub(r"<[^>]+>", "", txt)
+    txt = html_mod.unescape(txt)
+    lines = [re.sub(r"[ \t\u00a0]+", " ", ln).strip() for ln in txt.splitlines()]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(ln for ln in lines if ln)).strip()
+
+
+def _parse_local_eml_dir(eml_dir: Path, owner_uid: str) -> dict[str, dict]:
+    """Parses exported local .eml eBay purchase receipts for historical ItemIDs, prices, and image hashes."""
+    found: dict[str, dict] = {}
+    if not eml_dir.is_dir():
+        return found
+    cutoff_re = re.compile(
+        r"(?:More items to consider|Similar sponsored items|People who viewed|People also viewed|Things you.?ll love)",
+        re.I,
+    )
+    for eml_path in sorted(eml_dir.rglob("*.eml")):
+        try:
+            msg = email.message_from_bytes(eml_path.read_bytes())
+            subj = str(msg.get("Subject") or "")
+            subj_l = subj.lower()
+            if any(b in subj_l for b in ("you made the sale", "you got paid", "your item sold", "payout", "outbid", "submitted an offer")):
+                continue
+            date_iso = None
+            if msg.get("Date"):
+                try:
+                    dt = email.utils.parsedate_to_datetime(msg.get("Date"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    date_iso = dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                except Exception:
+                    pass
+            html_body = ""
+            txt_body = ""
+            if msg.is_multipart():
+                for part in msg.walk():
+                    ct = part.get_content_type()
+                    raw = part.get_payload(decode=True)
+                    if not raw:
+                        continue
+                    dec = raw.decode(part.get_content_charset() or "utf-8", errors="replace")
+                    if ct == "text/html":
+                        html_body += "\n" + dec
+                    elif ct == "text/plain":
+                        txt_body += "\n" + dec
+            else:
+                raw = msg.get_payload(decode=True) or b""
+                dec = raw.decode(msg.get_content_charset() or "utf-8", errors="replace")
+                if msg.get_content_type() == "text/html":
+                    html_body = dec
+                else:
+                    txt_body = dec
+            if html_body:
+                mc = cutoff_re.search(html_body)
+                if mc:
+                    html_body = html_body[: mc.start()]
+            plain = _html_to_plain(html_body) if html_body else txt_body
+            iids = list(dict.fromkeys(re.findall(r"(?:itemid=|itm/|Item(?:\s+ID|\s+number)?\s*:?\s*|\()(\d{11,14})", html_body + "\n" + plain, flags=re.I)))
+            hashes = []
+            for src in re.findall(r'src=["\'](https?://[^"\']+)["\']', html_body, flags=re.I):
+                if "ebayimg" in src or "svcs.ebay.com/imageser" in src:
+                    h = _extract_ebayimg_hash(src)
+                    if h and h not in hashes:
+                        hashes.append(h)
+            mp = re.search(r"(?:Price|Total):\s*\n?\s*(?:US\s*)?\$([\d,]+\.\d{2})", plain, flags=re.I)
+            px = round(float(mp.group(1).replace(",", "")), 2) if mp else None
+            ms = re.search(r"Seller:\s*\n?\s*(?:Member id\s*\n?\s*)?([A-Za-z0-9._\-$*]{2,40})", plain, flags=re.I)
+            seller = ms.group(1).strip() if ms else ""
+            if seller and owner_uid and seller.lower() == owner_uid.lower():
+                continue
+            for iid in iids:
+                rec = found.setdefault(iid, {
+                    "item_id": iid,
+                    "title": "",
+                    "purchase_date": date_iso,
+                    "purchase_price": px,
+                    "seller_user_id": seller,
+                    "candidate_images": [],
+                    "sources": ["local_eml"],
+                })
+                if date_iso and (not rec["purchase_date"] or date_iso < rec["purchase_date"]):
+                    rec["purchase_date"] = date_iso
+                if px is not None and rec["purchase_price"] is None:
+                    rec["purchase_price"] = px
+                if seller and not rec["seller_user_id"]:
+                    rec["seller_user_id"] = seller
+                if len(iids) == 1:
+                    for h in hashes:
+                        if h not in rec["candidate_images"]:
+                            rec["candidate_images"].append(h)
+        except Exception:
+            continue
+    return found
+
+
+def cmd_archive_purchases(args) -> None:
+    """Archives purchased eBay items (Orders, WonList, Feedback history, optional .eml dir, GetItem & s-l1600 photos) locally."""
+    token = refresh_access_token(args.sandbox)
+    ns = {"e": "urn:ebay:apis:eBLBaseComponents"}
+    out_dir = Path(args.out_dir).expanduser().resolve()
+    items_dir = out_dir / "items"
+    items_dir.mkdir(parents=True, exist_ok=True)
+
+    # Identify owner UserID to guarantee sold items are never archived as purchases
+    u_root = trading_api_call(
+        "GetUser",
+        '<?xml version="1.0" encoding="utf-8"?><GetUserRequest xmlns="urn:ebay:apis:eBLBaseComponents"><OutputSelector>User.UserID</OutputSelector></GetUserRequest>',
+        token,
+        sandbox=args.sandbox,
+    )
+    owner_uid = (u_root.findtext(".//e:User/e:UserID", "", ns) or "").strip()
+    print(f"[ARCHIVE] Authenticated eBay account: {owner_uid or '(unknown)'}")
+
+    records: dict[str, dict] = {}
+    sold_denylist: set[str] = set()
+
+    def ensure_rec(iid: str) -> dict:
+        return records.setdefault(iid, {
+            "purchase_key": iid,
+            "item_id": iid,
+            "title": "",
+            "purchase_date": None,
+            "purchase_price": None,
+            "shipping_cost": None,
+            "total_paid": None,
+            "quantity": 1,
+            "seller_user_id": "",
+            "order_numbers": [],
+            "category_id": "",
+            "category_name": "",
+            "condition_id": "",
+            "condition": "",
+            "condition_label": "",
+            "condition_description": "",
+            "aspects": {},
+            "description_html": "",
+            "ebay_url": f"{endpoints(args.sandbox)['itm_web']}/{iid}",
+            "candidate_images": [],
+            "sources": [],
+        })
+
+    # 1. GetOrders (Buyer, last 89 days)
+    now = datetime.now(timezone.utc)
+    start = now - timedelta(days=min(89, max(1, int(args.days))))
+    page = 1
+    while True:
+        xml_ord = f"""<?xml version="1.0" encoding="utf-8"?>
+<GetOrdersRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <CreateTimeFrom>{start.strftime("%Y-%m-%dT%H:%M:%SZ")}</CreateTimeFrom>
+  <CreateTimeTo>{now.strftime("%Y-%m-%dT%H:%M:%SZ")}</CreateTimeTo>
+  <OrderRole>Buyer</OrderRole>
+  <DetailLevel>ReturnAll</DetailLevel>
+  <Pagination><EntriesPerPage>100</EntriesPerPage><PageNumber>{page}</PageNumber></Pagination>
+</GetOrdersRequest>"""
+        root = trading_api_call("GetOrders", xml_ord, token, sandbox=args.sandbox)
+        if root.findtext("e:Ack", "", ns) not in ("Success", "Warning"):
+            break
+        orders = root.findall(".//e:OrderArray/e:Order", ns)
+        for order in orders:
+            eoid = (order.findtext("e:ExtendedOrderID", "", ns) or order.findtext("e:OrderID", "", ns) or "").strip()
+            created = (order.findtext("e:CreatedTime", "", ns) or "")[:19]
+            if created:
+                created += "Z"
+            seller_u = (order.findtext("e:SellerUserID", "", ns) or "").strip()
+            ord_ship = order.findtext("e:ShippingServiceSelected/e:ShippingServiceCost", "", ns)
+            ord_tot = order.findtext("e:Total", "", ns)
+            txs = order.findall(".//e:TransactionArray/e:Transaction", ns)
+            for tx in txs:
+                it = tx.find("e:Item", ns)
+                if it is None:
+                    continue
+                iid = (it.findtext("e:ItemID", "", ns) or "").strip()
+                if not iid:
+                    continue
+                rec = ensure_rec(iid)
+                if "ebay_orders_api" not in rec["sources"]:
+                    rec["sources"].append("ebay_orders_api")
+                rec["title"] = (it.findtext("e:Title", "", ns) or rec["title"]).strip()
+                if created and (not rec["purchase_date"] or created < rec["purchase_date"]):
+                    rec["purchase_date"] = created
+                tx_px = tx.findtext("e:TransactionPrice", "", ns)
+                if tx_px:
+                    rec["purchase_price"] = round(float(tx_px), 2)
+                if ord_ship and len(txs) == 1:
+                    rec["shipping_cost"] = round(float(ord_ship), 2)
+                if ord_tot and len(txs) == 1:
+                    rec["total_paid"] = round(float(ord_tot), 2)
+                rec["quantity"] = max(rec["quantity"], int(tx.findtext("e:QuantityPurchased", "1", ns) or 1))
+                rec["seller_user_id"] = (it.findtext("e:Seller/e:UserID", "", ns) or seller_u or rec["seller_user_id"]).strip()
+                if eoid and eoid not in rec["order_numbers"]:
+                    rec["order_numbers"].append(eoid)
+        tp = int(root.findtext(".//e:PaginationResult/e:TotalNumberOfPages", "1", ns) or 1)
+        if page >= tp or not orders:
+            break
+        page += 1
+    print(f"[1/4] GetOrders (Buyer, {args.days}d): {len(records)} item(s)")
+
+    # 2. GetFeedback historical buyer transactions (unless --skip-feedback)
+    if not args.skip_feedback:
+        for ftype in ("FeedbackReceivedAsSeller", "FeedbackReceivedAsBuyer", "FeedbackLeft"):
+            page = 1
+            while True:
+                xml_fb = f"""<?xml version="1.0" encoding="utf-8"?>
+<GetFeedbackRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <DetailLevel>ReturnAll</DetailLevel>
+  <FeedbackType>{ftype}</FeedbackType>
+  <Pagination><EntriesPerPage>200</EntriesPerPage><PageNumber>{page}</PageNumber></Pagination>
+</GetFeedbackRequest>"""
+                root = trading_api_call("GetFeedback", xml_fb, token, sandbox=args.sandbox)
+                if root.findtext("e:Ack", "", ns) not in ("Success", "Warning"):
+                    break
+                entries = root.findall(".//e:FeedbackDetailArray/e:FeedbackDetail", ns)
+                for fd in entries:
+                    iid = (fd.findtext("e:ItemID", "", ns) or "").strip()
+                    if not iid:
+                        continue
+                    role_l = (fd.findtext("e:Role", "", ns) or "").strip().lower()
+                    if ftype == "FeedbackReceivedAsSeller" or (ftype == "FeedbackLeft" and role_l == "buyer"):
+                        if iid not in records:
+                            sold_denylist.add(iid)
+                        continue
+                    if ftype == "FeedbackLeft" and role_l != "seller":
+                        continue
+                    rec = ensure_rec(iid)
+                    if "ebay_feedback_api" not in rec["sources"]:
+                        rec["sources"].append("ebay_feedback_api")
+                    ct = (fd.findtext("e:CommentTime", "", ns) or "")[:19]
+                    if ct:
+                        ct += "Z"
+                        if not rec["purchase_date"]:
+                            rec["purchase_date"] = ct
+                    cu = (fd.findtext("e:CommentingUser", "", ns) or "").strip()
+                    if cu and not rec["seller_user_id"]:
+                        rec["seller_user_id"] = cu
+                    ft = (fd.findtext("e:ItemTitle", "", ns) or "").strip()
+                    if ft and not rec["title"]:
+                        rec["title"] = ft
+                    fp = fd.findtext("e:ItemPrice", "", ns)
+                    if fp and rec["purchase_price"] is None:
+                        rec["purchase_price"] = round(float(fp), 2)
+                tp = int(root.findtext(".//e:PaginationResult/e:TotalNumberOfPages", "1", ns) or 1)
+                if page >= tp or not entries:
+                    break
+                page += 1
+        print(f"[2/4] GetFeedback buyer history merged: {len(records)} unique purchased item(s)")
+
+    # 3. Optional local .eml receipt directory
+    if args.eml_dir:
+        eml_items = _parse_local_eml_dir(Path(args.eml_dir).expanduser(), owner_uid)
+        for iid, er in eml_items.items():
+            if iid in sold_denylist:
+                continue
+            rec = ensure_rec(iid)
+            if "local_eml" not in rec["sources"]:
+                rec["sources"].append("local_eml")
+            if er.get("purchase_date") and (not rec["purchase_date"] or er["purchase_date"] < rec["purchase_date"]):
+                rec["purchase_date"] = er["purchase_date"]
+            if er.get("purchase_price") is not None and rec["purchase_price"] is None:
+                rec["purchase_price"] = er["purchase_price"]
+            if er.get("seller_user_id") and not rec["seller_user_id"]:
+                rec["seller_user_id"] = er["seller_user_id"]
+            for h in er.get("candidate_images") or []:
+                if h not in rec["candidate_images"]:
+                    rec["candidate_images"].append(h)
+        print(f"[3/4] Local .eml receipts parsed: {len(records)} total unique item(s)")
+
+    # 4. Parallel GetItem enrichment + full-resolution s-l1600 local download
+    workers = max(1, min(16, int(args.workers)))
+
+    def enrich_and_save(rec: dict) -> dict | None:
+        iid = rec["item_id"]
+        try:
+            gi_xml = f"""<?xml version="1.0" encoding="utf-8"?>
+<GetItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
+  <ItemID>{iid}</ItemID>
+  <DetailLevel>ReturnAll</DetailLevel>
+  <IncludeItemSpecifics>true</IncludeItemSpecifics>
+</GetItemRequest>"""
+            root = trading_api_call("GetItem", gi_xml, token, sandbox=args.sandbox)
+            if root.findtext("e:Ack", "", ns) in ("Success", "Warning"):
+                it = root.find("e:Item", ns)
+                if it is not None:
+                    seller = (it.findtext("e:Seller/e:UserID", "", ns) or "").strip()
+                    if owner_uid and seller.lower() == owner_uid.lower():
+                        return None
+                    if "ebay_getitem_api" not in rec["sources"]:
+                        rec["sources"].append("ebay_getitem_api")
+                    rec["title"] = (it.findtext("e:Title", "", ns) or rec["title"]).strip()
+                    rec["description_html"] = (it.findtext("e:Description", "", ns) or "").strip()
+                    rec["category_id"] = (it.findtext("e:PrimaryCategory/e:CategoryID", "", ns) or "").strip()
+                    rec["category_name"] = (it.findtext("e:PrimaryCategory/e:CategoryName", "", ns) or "").strip()
+                    cid = (it.findtext("e:ConditionID", "", ns) or "").strip()
+                    rec["condition_id"] = cid
+                    rec["condition"] = CONDITION_ID_TO_ENUM.get(cid, "")
+                    rec["condition_label"] = (it.findtext("e:ConditionDisplayName", "", ns) or "").strip()
+                    rec["condition_description"] = (it.findtext("e:ConditionDescription", "", ns) or "").strip()
+                    if seller and not rec["seller_user_id"]:
+                        rec["seller_user_id"] = seller
+                    cpx = it.findtext("e:SellingStatus/e:CurrentPrice", "", ns)
+                    if cpx and rec["purchase_price"] is None:
+                        rec["purchase_price"] = round(float(cpx), 2)
+                    for nvl in it.findall(".//e:ItemSpecifics/e:NameValueList", ns):
+                        n = (nvl.findtext("e:Name", "", ns) or "").strip()
+                        vals = [(v.text or "").strip() for v in nvl.findall("e:Value", ns) if (v.text or "").strip()]
+                        if n and vals:
+                            rec["aspects"][n] = vals
+                    pics = [(p.text or "").strip() for p in it.findall(".//e:PictureDetails/e:PictureURL", ns) if (p.text or "").strip()]
+                    if pics:
+                        rec["candidate_images"] = pics + [c for c in rec["candidate_images"] if c not in pics]
+        except Exception:
+            pass
+
+        if owner_uid and rec["seller_user_id"].lower() == owner_uid.lower():
+            return None
+
+        title = rec["title"] or f"eBay Item #{iid}"
+        rec["title"] = title
+        d_pref = (rec["purchase_date"] or "")[:10]
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d_pref):
+            d_pref = "undated"
+        slug = re.sub(r"[^a-zA-Z0-9]+", "-", title.lower()).strip("-")[:44].rstrip("-") or "item"
+        folder = items_dir / f"{d_pref}_{iid}_{slug}"
+        img_dir = folder / "images"
+        img_dir.mkdir(parents=True, exist_ok=True)
+
+        local_images = []
+        cdn_urls = []
+        if not args.skip_images:
+            seen_sha = set()
+            seen_h = set()
+            idx_i = 1
+            for cand in rec["candidate_images"][:24]:
+                h = _extract_ebayimg_hash(cand) if cand.startswith("http") else cand
+                if h and h in seen_h:
+                    continue
+                if h:
+                    seen_h.add(h)
+                try_urls = [
+                    f"https://i.ebayimg.com/images/g/{h}/s-l1600.jpg",
+                    f"https://i.ebayimg.com/images/g/{h}/s-l1600.webp",
+                    f"https://i.ebayimg.com/images/g/{h}/s-l500.jpg",
+                ] if h else [cand]
+                if cand.startswith("http") and cand not in try_urls:
+                    try_urls.append(cand)
+                for u in try_urls:
+                    try:
+                        req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
+                        with urllib.request.urlopen(req, timeout=18) as resp:
+                            raw = resp.read(16 * 1024 * 1024)
+                        ext, w, hh = _detect_image_dims(raw)
+                        if not ext or len(raw) < 2500 or w < 64 or hh < 64:
+                            continue
+                        sha = hashlib.sha256(raw).hexdigest()
+                        if sha in seen_sha:
+                            break
+                        seen_sha.add(sha)
+                        fn = f"{idx_i:02d}.{ext}"
+                        (img_dir / fn).write_bytes(raw)
+                        idx_i += 1
+                        cdn_urls.append(u)
+                        local_images.append({"filename": fn, "width": w, "height": hh, "bytes": len(raw), "sha256": sha, "source_url": u})
+                        break
+                    except Exception:
+                        continue
+
+        desc_html = rec["description_html"] or f"<p>{html_mod.escape(title)}</p>"
+        (folder / "description.html").write_text(desc_html, encoding="utf-8")
+        (folder / "description.txt").write_text(_html_to_plain(desc_html), encoding="utf-8")
+        meta = {
+            **{k: v for k, v in rec.items() if k not in ("candidate_images", "description_html")},
+            "folder": folder.name,
+            "local_dir": str(folder),
+            "images": local_images,
+            "image_count": len(local_images),
+            "cdn_image_urls": cdn_urls,
+            "has_original_description": bool(rec["description_html"]),
+            "archived_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        (folder / "metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        return {
+            "purchase_key": iid,
+            "item_id": iid,
+            "folder": folder.name,
+            "title": title,
+            "purchase_date": rec["purchase_date"],
+            "year": (rec["purchase_date"] or "")[:4] or "Unknown",
+            "purchase_price": rec["purchase_price"],
+            "shipping_cost": rec["shipping_cost"],
+            "total_paid": rec["total_paid"],
+            "quantity": rec["quantity"],
+            "seller_user_id": rec["seller_user_id"],
+            "order_number": rec["order_numbers"][0] if rec["order_numbers"] else "",
+            "category_id": rec["category_id"],
+            "category_name": rec["category_name"],
+            "condition": rec["condition"],
+            "condition_label": rec["condition_label"],
+            "aspects": rec["aspects"],
+            "ebay_url": rec["ebay_url"],
+            "image_files": [im["filename"] for im in local_images],
+            "image_count": len(local_images),
+            "cdn_image_urls": cdn_urls[:12],
+            "sources": rec["sources"],
+        }
+
+    print(f"[4/4] Enriching {len(records)} item(s) via GetItem & downloading full-res images ({workers} workers)...")
+    archived: list[dict] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        for res in ex.map(enrich_and_save, records.values()):
+            if res:
+                archived.append(res)
+
+    archived.sort(key=lambda x: (x.get("purchase_date") or "0000-00-00", x["item_id"]), reverse=True)
+    idx_doc = {
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "account": owner_uid,
+        "total_items": len(archived),
+        "items_with_images": sum(1 for x in archived if x["image_count"] > 0),
+        "total_images": sum(x["image_count"] for x in archived),
+        "items": archived,
+    }
+    (out_dir / "purchases_index.json").write_text(json.dumps(idx_doc, indent=2), encoding="utf-8")
+    with (out_dir / "purchases.csv").open("w", encoding="utf-8-sig", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["Purchase Date", "Item ID", "Order Number", "Title", "Purchase Price", "Seller", "Category", "Condition", "Image Count", "Local Folder", "eBay URL"])
+        for it in archived:
+            w.writerow([
+                it.get("purchase_date") or "", it["item_id"], it.get("order_number") or "", it["title"],
+                f"{it['purchase_price']:.2f}" if it.get("purchase_price") is not None else "",
+                it.get("seller_user_id") or "", it.get("category_name") or "", it.get("condition_label") or it.get("condition") or "",
+                it["image_count"], str(items_dir / it["folder"]), it["ebay_url"],
+            ])
+    print(f"\n[DONE] Archived {idx_doc['total_items']} purchased items ({idx_doc['items_with_images']} with photos, {idx_doc['total_images']} images) -> {out_dir}")
+
+
+def cmd_resell(args) -> None:
+    """Stages or publishes a resale eBay listing directly from an archived purchase directory."""
+    item_dir = Path(args.item_dir).expanduser().resolve()
+    meta_file = item_dir / "metadata.json"
+    if not meta_file.is_file():
+        sys.exit(f"Error: metadata.json not found in {item_dir}")
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    img_dir = item_dir / "images"
+    local_photos = sorted(
+        [str(p) for p in img_dir.iterdir() if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp", ".gif")]
+    )[:12] if img_dir.is_dir() else []
+    if not local_photos and not meta.get("cdn_image_urls"):
+        sys.exit(f"Error: No images found in {img_dir}. Add at least one photo before reselling.")
+
+    desc_html = (item_dir / "description.html").read_text(encoding="utf-8") if (item_dir / "description.html").is_file() else f"<p>{html_mod.escape(meta.get('title', ''))}</p>"
+    orig_price = meta.get("purchase_price") or meta.get("total_paid") or 25.0
+    price = float(args.price) if args.price is not None else float(orig_price)
+    cond = (args.condition or meta.get("condition") or "USED_EXCELLENT").upper()
+    if cond == "NEW" and not args.condition:
+        cond = "USED_EXCELLENT"
+
+    listing_payload = {
+        "title": (args.title or meta.get("title") or "")[:80],
+        "description": desc_html,
+        "price": round(max(1.0, price), 2),
+        "condition": cond,
+        "condition_description": args.condition_description or meta.get("condition_description") or "",
+        "category_id": args.category_id or meta.get("category_id") or "",
+        "sku": args.sku or f"RESELL-{str(meta.get('item_id') or '')[-10:]}-{uuid.uuid4().hex[:6].upper()}",
+        "quantity": int(args.quantity or 1),
+        "aspects": meta.get("aspects") or {},
+        "photos": local_photos or list(meta.get("cdn_image_urls") or [])[:12],
+    }
+
+    tmp_json = item_dir / ".resell_payload.tmp.json"
+    try:
+        tmp_json.write_text(json.dumps(listing_payload, indent=2), encoding="utf-8")
+        post_args = argparse.Namespace(
+            file=str(tmp_json),
+            title=None,
+            description=None,
+            price=None,
+            condition=None,
+            category_id=None,
+            sku=None,
+            quantity=None,
+            photos=None,
+            draft_only=bool(args.draft_only),
+            dry_run=bool(args.dry_run),
+            sandbox=bool(args.sandbox),
+        )
+        cmd_post(post_args)
+    finally:
+        if tmp_json.exists():
+            tmp_json.unlink()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Cross-post listings to eBay via official Sell Inventory + Media REST APIs")
     parser.add_argument("--env-file", default=".env", help="Path to .env file (default: .env)")
@@ -769,6 +1359,28 @@ def main() -> None:
     p_drop.add_argument("--state-file", required=True, help="Path to price drop state JSON (see price_drop.example.json)")
     p_drop.add_argument("--apply", action="store_true", help="Apply live price revisions (default: dry-run)")
     p_drop.set_defaults(func=cmd_auto_drop)
+
+    p_arch = sub.add_parser("archive-purchases", help="Download purchased eBay items, specifics, descriptions, and full-res images locally")
+    p_arch.add_argument("--out-dir", default="./ebay-purchases", help="Local directory to store archived purchases (default: ./ebay-purchases)")
+    p_arch.add_argument("--days", type=int, default=89, help="Recent GetOrders lookback window in days (max 89)")
+    p_arch.add_argument("--eml-dir", help="Optional directory of exported eBay purchase .eml receipts to include older orders & CDN image hashes")
+    p_arch.add_argument("--workers", type=int, default=8, help="Concurrent GetItem & image download workers (default: 8)")
+    p_arch.add_argument("--skip-feedback", action="store_true", help="Skip historical GetFeedback buyer transaction scan")
+    p_arch.add_argument("--skip-images", action="store_true", help="Archive metadata/descriptions without downloading images")
+    p_arch.set_defaults(func=cmd_archive_purchases)
+
+    p_resell = sub.add_parser("resell", help="Stage or publish a resale listing from an archived purchase item directory")
+    p_resell.add_argument("item_dir", help="Path to an archived purchase folder containing metadata.json and images/")
+    p_resell.add_argument("--price", type=float, help="Override resale price in USD (defaults to original purchase price)")
+    p_resell.add_argument("--condition", help="Override eBay condition enum (defaults to USED_EXCELLENT for prior New items)")
+    p_resell.add_argument("--condition-description", help="Optional condition notes for buyers")
+    p_resell.add_argument("--title", help="Override listing title (max 80 chars)")
+    p_resell.add_argument("--category-id", help="Override eBay categoryId")
+    p_resell.add_argument("--sku", help="Custom resale SKU")
+    p_resell.add_argument("--quantity", type=int, default=1, help="Available quantity (default: 1)")
+    p_resell.add_argument("--draft-only", action="store_true", help="Stage as an editable draft offer in Seller Hub without publishing live")
+    p_resell.add_argument("--dry-run", action="store_true", help="Print validated resale payloads without calling eBay")
+    p_resell.set_defaults(func=cmd_resell)
 
     args = parser.parse_args()
     load_dotenv(Path(args.env_file))

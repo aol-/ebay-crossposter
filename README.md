@@ -57,6 +57,24 @@ python3 ebay_crosspost.py auto-drop --state-file price_drop.example.json
 python3 ebay_crosspost.py auto-drop --state-file my_drops.json --apply
 ```
 
+## Archiving Purchased Items & 1-Click Reselling (`v1.2.0`)
+
+Save your purchased eBay history locally — including full-resolution (`s-l1600`) listing photos, HTML descriptions, item specifics, category IDs, prices, and seller details — by combining `GetOrders` (`OrderRole=Buyer`), all-time `GetFeedback` buyer transactions, optional exported `.eml` purchase receipts, and parallel `GetItem` enrichment:
+
+```bash
+# Archive purchased items + full-res local images into ./ebay-purchases/ (plus purchases_index.json & purchases.csv):
+python3 ebay_crosspost.py archive-purchases --out-dir ./ebay-purchases
+
+# Also include older exported eBay order confirmation .eml receipts for extra historical titles & CDN image hashes:
+python3 ebay_crosspost.py archive-purchases --out-dir ./ebay-purchases --eml-dir ~/ebay-receipts-eml
+
+# Stage a resale draft directly from any archived purchase folder (uploads local images to EPS):
+python3 ebay_crosspost.py resell ./ebay-purchases/items/2026-11-30_123456789012_example-item --price 44.99 --draft-only
+
+# Validate resale payload locally without making API calls:
+python3 ebay_crosspost.py resell ./ebay-purchases/items/2026-11-30_123456789012_example-item --dry-run
+```
+
 ## License
 
 GPL-3.0-or-later
