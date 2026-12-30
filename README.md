@@ -75,6 +75,27 @@ python3 ebay_crosspost.py resell ./ebay-purchases/items/2026-11-30_123456789012_
 python3 ebay_crosspost.py resell ./ebay-purchases/items/2026-11-30_123456789012_example-item --dry-run
 ```
 
+## Pre-Flight Linter, Margin Estimator & Dry-Run Diffing (`v1.3.0`)
+
+```bash
+# Lint a listing JSON offline (checks title/description/SKU/condition, photo magic bytes & dimensions, duplicate photos, eBay fees & net margin):
+python3 ebay_crosspost.py --validate --file my_item.json --cost-basis 45.00 --shipping-cost 8.50 --json
+
+# Compare a dry-run listing payload against a baseline JSON and preview fee/margin math:
+python3 ebay_crosspost.py post --file my_item.json --dry-run --diff-against baseline.json --json
+
+# Preview scheduled price drops as structured JSON (with net payout impact):
+python3 ebay_crosspost.py auto-drop --state-file price_drop.example.json --json
+```
+
+All eBay REST (`http_json`) and Trading XML (`trading_api_call`) requests automatically retry transient `429` (honoring `Retry-After`) and `5xx` / network errors with exponential backoff while failing fast on non-retryable `4xx` responses.
+
+## Run Unit Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
 ## License
 
 GPL-3.0-or-later

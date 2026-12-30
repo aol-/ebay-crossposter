@@ -22,6 +22,8 @@ import re
 import sys
 import csv
 import json
+import math
+import time
 import uuid
 import html as html_mod
 import email
@@ -38,6 +40,23 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+VERSION = "1.3.0"
+DEFAULT_EBAY_FEE_RATE = 0.1325
+MAX_EBAY_PHOTOS = 24
+MAX_EBAY_PHOTO_BYTES = 12 * 1024 * 1024
+RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
+
+
+class EbayAPIError(RuntimeError):
+    """Structured HTTP error raised by eBay REST/Trading helpers."""
+
+    def __init__(self, status: int, method: str, url: str, payload: dict) -> None:
+        self.status = int(status)
+        self.method = method
+        self.url = url
+        self.payload = payload
+        super().__init__(f"HTTP {self.status} {method} {url}: {json.dumps(payload, indent=2)}")
 
 OAUTH_SCOPES = [
     "https://api.ebay.com/oauth/api_scope",
@@ -117,12 +136,28 @@ def _basic_auth_header(client_id: str, client_secret: str) -> str:
     return "Basic " + base64.b64encode(raw).decode("ascii")
 
 
+def _retry_delay_seconds(attempt: int, backoff_base: float, backoff_max: float, retry_after_hdr: str | None = None) -> float:
+    if retry_after_hdr:
+        try:
+            ra = float(str(retry_after_hdr).strip())
+            if math.isfinite(ra) and ra >= 0:
+                return min(ra, backoff_max)
+        except (TypeError, ValueError):
+            pass
+    if backoff_base <= 0:
+        return 0.0
+    return min(backoff_max, backoff_base * (2**attempt))
+
+
 def http_json(
     method: str,
     url: str,
     headers: dict,
     body: dict | bytes | None = None,
     timeout: int = 30,
+    retries: int = 3,
+    backoff_base: float = 0.5,
+    backoff_max: float = 8.0,
 ) -> tuple[int, dict, dict]:
     data = None
     req_headers = dict(headers)
@@ -132,19 +167,378 @@ def http_json(
     elif isinstance(body, (bytes, bytearray)):
         data = bytes(body)
 
-    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            parsed = json.loads(raw) if raw.strip() else {}
-            return resp.status, dict(resp.headers.items()), parsed
-    except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8", errors="replace")
+    attempts = max(1, int(retries) + 1)
+    for attempt in range(attempts):
+        req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
         try:
-            err_json = json.loads(raw) if raw.strip() else {"raw": raw}
-        except Exception:
-            err_json = {"raw": raw}
-        raise RuntimeError(f"HTTP {e.code} {method} {url}: {json.dumps(err_json, indent=2)}") from e
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                try:
+                    parsed = json.loads(raw) if raw.strip() else {}
+                except json.JSONDecodeError as exc:
+                    raise EbayAPIError(resp.status, method, url, {"error": "invalid_json", "raw": raw[:300]}) from exc
+                return resp.status, dict(resp.headers.items()), parsed
+        except urllib.error.HTTPError as e:
+            code = int(e.code)
+            retry_after = e.headers.get("Retry-After") if e.headers else None
+            raw = e.read().decode("utf-8", errors="replace")
+            e.close()
+            try:
+                err_json = json.loads(raw) if raw.strip() else {"raw": raw}
+            except Exception:
+                err_json = {"raw": raw}
+            if code in RETRYABLE_HTTP_CODES and attempt + 1 < attempts:
+                delay = _retry_delay_seconds(attempt, backoff_base, backoff_max, retry_after)
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            raise EbayAPIError(code, method, url, err_json) from e
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if attempt + 1 < attempts:
+                delay = _retry_delay_seconds(attempt, backoff_base, backoff_max)
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            raise
+    raise RuntimeError(f"Unreachable retry exhaustion for {method} {url}")
+
+
+def calculate_ebay_fees_and_margin(
+    price: float,
+    *,
+    fee_rate: float = DEFAULT_EBAY_FEE_RATE,
+    fixed_fee: float | None = None,
+    ad_rate_pct: float = 0.0,
+    shipping_cost: float = 0.0,
+    buyer_shipping: float = 0.0,
+    sales_tax_pct: float = 0.0,
+    cost_basis: float | None = None,
+) -> dict:
+    """Compute estimated eBay Final Value Fee, promoted ad fee, net payout, profit, margin, and breakeven price."""
+    for name, val in (
+        ("price", price),
+        ("fee_rate", fee_rate),
+        ("ad_rate_pct", ad_rate_pct),
+        ("shipping_cost", shipping_cost),
+        ("buyer_shipping", buyer_shipping),
+        ("sales_tax_pct", sales_tax_pct),
+    ):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise ValueError(f"{name} must be a finite number")
+        if float(val) < 0:
+            raise ValueError(f"{name} cannot be negative")
+
+    if float(fee_rate) > 1.0:
+        raise ValueError("fee_rate must be between 0.0 and 1.0")
+    if float(ad_rate_pct) > 100.0:
+        raise ValueError("ad_rate_pct must be between 0 and 100")
+    if float(sales_tax_pct) > 100.0:
+        raise ValueError("sales_tax_pct must be between 0 and 100")
+
+    if cost_basis is not None:
+        if isinstance(cost_basis, bool) or not isinstance(cost_basis, (int, float)) or not math.isfinite(float(cost_basis)) or float(cost_basis) < 0:
+            raise ValueError("cost_basis must be a non-negative finite number")
+
+    p = float(price)
+    bship = float(buyer_shipping)
+    scost = float(shipping_cost)
+    frate = float(fee_rate)
+    arate = float(ad_rate_pct) / 100.0
+    tax_mult = 1.0 + (float(sales_tax_pct) / 100.0)
+    gross = round(p + bship, 2)
+    if fixed_fee is not None and (isinstance(fixed_fee, bool) or not isinstance(fixed_fee, (int, float))):
+        raise ValueError("fixed_fee must be a non-negative finite number")
+    per_order_fee = float(fixed_fee) if fixed_fee is not None else (0.30 if gross <= 10.0 else 0.40)
+    if not math.isfinite(per_order_fee) or per_order_fee < 0:
+        raise ValueError("fixed_fee must be a non-negative finite number")
+
+    fvf_base = (p + bship) * tax_mult
+    final_value_fee = round(fvf_base * frate + per_order_fee, 2)
+    promoted_ad_fee = round(fvf_base * arate, 2)
+    total_fees = round(final_value_fee + promoted_ad_fee, 2)
+    net_payout = round(gross - total_fees - scost, 2)
+
+    net_profit = round(net_payout - float(cost_basis), 2) if cost_basis is not None else None
+    margin_num = net_profit if net_profit is not None else net_payout
+    net_margin_pct = round((margin_num / gross) * 100.0, 2) if gross > 0 else 0.0
+    roi_pct = round((net_profit / float(cost_basis)) * 100.0, 2) if (net_profit is not None and float(cost_basis) > 0) else None
+
+    effective_rate = (frate + arate) * tax_mult
+    target_cost = scost + per_order_fee + (float(cost_basis) if cost_basis is not None else 0.0)
+    if effective_rate < 0.99:
+        breakeven_gross = target_cost / (1.0 - effective_rate)
+        breakeven_price = round(max(0.0, breakeven_gross - bship), 2)
+    else:
+        breakeven_price = None
+
+    return {
+        "gross_sale": gross,
+        "item_price": round(p, 2),
+        "buyer_shipping": round(bship, 2),
+        "fee_rate": frate,
+        "fixed_fee": round(per_order_fee, 2),
+        "final_value_fee": final_value_fee,
+        "promoted_ad_fee": promoted_ad_fee,
+        "total_fees": total_fees,
+        "shipping_cost": round(scost, 2),
+        "net_payout": net_payout,
+        "cost_basis": round(float(cost_basis), 2) if cost_basis is not None else None,
+        "net_profit": net_profit,
+        "net_margin_pct": net_margin_pct,
+        "roi_pct": roi_pct,
+        "breakeven_price": breakeven_price,
+    }
+
+
+def validate_listing_photos(
+    photos: list,
+    *,
+    base_dir: Path | None = None,
+    min_long_edge: int = 500,
+    max_bytes: int = MAX_EBAY_PHOTO_BYTES,
+) -> dict:
+    """Pre-flight validate listing photo paths/URLs (count, existence, magic bytes, dimensions, duplicates)."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    checked: list[dict] = []
+
+    if not isinstance(photos, list):
+        return {"ok": False, "count": 0, "errors": ["'photos' must be a list"], "warnings": [], "items": []}
+    if len(photos) == 0:
+        errors.append("eBay requires at least 1 photo in 'photos'")
+    elif len(photos) > MAX_EBAY_PHOTOS:
+        errors.append(f"Too many photos ({len(photos)}); eBay allows at most {MAX_EBAY_PHOTOS}")
+
+    seen_urls: set[str] = set()
+    seen_hashes: set[str] = set()
+
+    for idx, raw in enumerate(photos):
+        entry = str(raw or "").strip()
+        if not entry:
+            errors.append(f"Photo #{idx + 1}: empty path/URL")
+            continue
+        parsed = urllib.parse.urlparse(entry)
+        if parsed.scheme in ("http", "https"):
+            if parsed.scheme == "http":
+                warnings.append(f"Photo #{idx + 1}: plain http:// URL may be rejected by eBay ({entry}); prefer https://")
+            if not parsed.netloc:
+                errors.append(f"Photo #{idx + 1}: invalid remote URL {entry!r}")
+                continue
+            if entry in seen_urls:
+                warnings.append(f"Photo #{idx + 1}: duplicate URL ({entry})")
+            seen_urls.add(entry)
+            checked.append({"index": idx + 1, "kind": "remote_url", "source": entry, "ok": True})
+            continue
+        if parsed.scheme and len(parsed.scheme) > 1:
+            errors.append(f"Photo #{idx + 1}: unsupported URL scheme {parsed.scheme!r}")
+            continue
+
+        p = Path(entry).expanduser()
+        if not p.is_absolute() and base_dir is not None:
+            p = (base_dir / p).resolve()
+        if not p.is_file():
+            errors.append(f"Photo #{idx + 1}: local file not found ({entry})")
+            checked.append({"index": idx + 1, "kind": "local_file", "source": str(p), "ok": False})
+            continue
+
+        try:
+            size = p.stat().st_size
+            if size == 0:
+                errors.append(f"Photo #{idx + 1}: empty image file ({p.name})")
+                checked.append({"index": idx + 1, "kind": "local_file", "source": str(p), "ok": False})
+                continue
+            if size > max_bytes:
+                errors.append(f"Photo #{idx + 1}: exceeds {max_bytes // (1024 * 1024)} MiB eBay limit ({p.name}, {size} bytes)")
+                checked.append({"index": idx + 1, "kind": "local_file", "source": str(p), "ok": False})
+                continue
+            raw_bytes = p.read_bytes()
+        except OSError as exc:
+            errors.append(f"Photo #{idx + 1}: cannot read file ({p.name}: {exc})")
+            checked.append({"index": idx + 1, "kind": "local_file", "source": str(p), "ok": False})
+            continue
+        fmt, w, h = _detect_image_dims(raw_bytes)
+        if not fmt or w <= 0 or h <= 0:
+            errors.append(f"Photo #{idx + 1}: unrecognized, zero-dimension, or corrupt image format ({p.name})")
+            checked.append({"index": idx + 1, "kind": "local_file", "source": str(p), "ok": False})
+            continue
+        if max(w, h) < min_long_edge:
+            warnings.append(
+                f"Photo #{idx + 1}: {p.name} is {w}x{h}px (eBay recommends longest side >= {min_long_edge}px)"
+            )
+        sha = hashlib.sha256(raw_bytes).hexdigest()
+        if sha in seen_hashes:
+            warnings.append(f"Photo #{idx + 1}: duplicate image content ({p.name})")
+        seen_hashes.add(sha)
+        checked.append({
+            "index": idx + 1,
+            "kind": "local_file",
+            "source": str(p),
+            "format": fmt,
+            "width": w,
+            "height": h,
+            "bytes": size,
+            "sha256": sha[:12],
+            "ok": True,
+        })
+
+    return {
+        "ok": len(errors) == 0,
+        "count": len(photos),
+        "errors": errors,
+        "warnings": warnings,
+        "items": checked,
+    }
+
+
+def lint_listing(
+    item: dict,
+    *,
+    base_dir: Path | None = None,
+    cost_basis: float | None = None,
+    shipping_cost: float = 0.0,
+    fee_rate: float = DEFAULT_EBAY_FEE_RATE,
+    ad_rate_pct: float = 0.0,
+) -> dict:
+    """Comprehensive offline pre-flight linter for an eBay listing dict."""
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if not isinstance(item, dict):
+        return {"ok": False, "errors": ["Listing root must be a JSON object"], "warnings": [], "photo_report": {}, "economics": None}
+
+    title = str(item.get("title") or "").strip()
+    if not title:
+        errors.append("Missing required field: 'title'")
+    else:
+        if len(title) > 80:
+            errors.append(f"Title exceeds eBay 80-character limit ({len(title)} chars)")
+        if title.isupper() and len(title) >= 12:
+            warnings.append("Title is ALL CAPS (eBay search prefers mixed case)")
+
+    desc = str(item.get("description") or "").strip()
+    if not desc:
+        errors.append("Missing required field: 'description'")
+    else:
+        if len(desc) > 500000:
+            errors.append(f"Description exceeds 500,000-character limit ({len(desc)} chars)")
+        if re.search(r"(?i)<script\b|javascript:|on(?:load|error|click)\s*=", desc):
+            errors.append("Description contains active script content disallowed by eBay")
+
+    raw_price = item.get("price")
+    price_val: float | None = None
+    if raw_price is None or isinstance(raw_price, bool):
+        errors.append("Missing or invalid numeric field: 'price'")
+    else:
+        try:
+            pv = float(raw_price)
+            if not math.isfinite(pv) or pv < 0.99:
+                errors.append(f"Price must be a finite number >= $0.99 (got {raw_price!r})")
+            else:
+                price_val = round(pv, 2)
+        except (TypeError, ValueError):
+            errors.append(f"Price must be numeric (got {raw_price!r})")
+
+    qty = item.get("quantity", 1)
+    if isinstance(qty, bool) or not isinstance(qty, int) or qty < 1:
+        errors.append(f"Quantity must be a positive integer >= 1 (got {qty!r})")
+
+    cond = str(item.get("condition") or "").strip().upper()
+    if not cond or cond not in VALID_CONDITIONS:
+        errors.append(f"Invalid condition {cond!r} (expected one of {len(VALID_CONDITIONS)} valid eBay enums)")
+
+    sku = str(item.get("sku") or "").strip()
+    if sku and len(sku) > 50:
+        errors.append(f"SKU exceeds eBay 50-character limit ({len(sku)} chars)")
+    if sku and not re.fullmatch(r"[A-Za-z0-9._-]+", sku):
+        warnings.append(f"SKU {sku!r} contains special characters; alphanumeric/hyphen/underscore is safest")
+
+    cat_id = str(item.get("category_id") or "").strip()
+    if cat_id and not cat_id.isdigit():
+        errors.append(f"category_id must be numeric (got {cat_id!r})")
+    elif not cat_id:
+        warnings.append("category_id is empty (will rely on Taxonomy auto-suggestion at post time)")
+
+    aspects = item.get("aspects")
+    if aspects is not None:
+        if not isinstance(aspects, dict):
+            errors.append("'aspects' must be an object mapping aspect names to string/list values")
+        else:
+            for ak, av in aspects.items():
+                vals = av if isinstance(av, list) else [av]
+                for v in vals:
+                    if len(str(v)) > 65:
+                        warnings.append(f"Aspect '{ak}' value exceeds eBay 65-character limit ({len(str(v))} chars)")
+
+    photo_report = validate_listing_photos(item.get("photos", []), base_dir=base_dir)
+    errors.extend(photo_report["errors"])
+    warnings.extend(photo_report["warnings"])
+
+    economics = None
+    if price_val is not None:
+        raw_cost = cost_basis if cost_basis is not None else item.get("cost_basis")
+        raw_ship = shipping_cost if shipping_cost != 0.0 else item.get("shipping_cost", 0.0)
+        raw_bship = item.get("buyer_shipping", 0.0)
+        try:
+            for field_lbl, raw_val in (("cost_basis", raw_cost), ("shipping_cost", raw_ship), ("buyer_shipping", raw_bship)):
+                if isinstance(raw_val, bool):
+                    raise ValueError(f"{field_lbl} must be numeric, not boolean")
+            eff_cost = float(raw_cost) if raw_cost is not None else None
+            eff_ship = float(raw_ship or 0.0)
+            eff_bship = float(raw_bship or 0.0)
+            economics = calculate_ebay_fees_and_margin(
+                price_val,
+                fee_rate=fee_rate,
+                ad_rate_pct=ad_rate_pct,
+                shipping_cost=eff_ship,
+                buyer_shipping=eff_bship,
+                cost_basis=eff_cost,
+            )
+            if economics["net_payout"] <= 0:
+                warnings.append(f"Estimated net payout is non-positive (${economics['net_payout']:.2f}) after fees/shipping")
+            elif economics["net_profit"] is not None and economics["net_profit"] < 0:
+                be_str = f"${economics['breakeven_price']:.2f}" if economics["breakeven_price"] is not None else "N/A"
+                warnings.append(
+                    f"Negative estimated net profit (${economics['net_profit']:.2f}; breakeven is {be_str})"
+                )
+        except (TypeError, ValueError) as exc:
+            errors.append(f"Economics calculation failed: {exc}")
+
+    return {
+        "ok": len(errors) == 0,
+        "version": VERSION,
+        "title": title,
+        "sku": sku,
+        "errors": errors,
+        "warnings": warnings,
+        "photo_report": photo_report,
+        "economics": economics,
+    }
+
+
+def diff_listing_payloads(before: dict, after: dict) -> dict:
+    """Compute a deterministic field-level dry-run diff between two listing/offer payload dicts."""
+    changes: list[dict] = []
+
+    def _walk(a, b, prefix: str) -> None:
+        if isinstance(a, dict) and isinstance(b, dict):
+            for key in sorted(set(a.keys()) | set(b.keys())):
+                path = f"{prefix}.{key}" if prefix else str(key)
+                if key not in a:
+                    changes.append({"path": path, "change": "added", "before": None, "after": b[key]})
+                elif key not in b:
+                    changes.append({"path": path, "change": "removed", "before": a[key], "after": None})
+                else:
+                    _walk(a[key], b[key], path)
+            return
+        if a != b:
+            changes.append({"path": prefix or "$", "change": "changed", "before": a, "after": b})
+
+    _walk(before if isinstance(before, dict) else {}, after if isinstance(after, dict) else {}, "")
+    return {
+        "has_changes": len(changes) > 0,
+        "changed_count": len(changes),
+        "changes": changes,
+    }
 
 
 def refresh_access_token(sandbox: bool) -> str:
@@ -332,10 +726,32 @@ def cmd_suggest_category(args) -> None:
         print(f"  [{cat.get('categoryId')}] {path_str}")
 
 
+def _emit_cli_error(message: str, json_out: bool = False, code: int = 1) -> None:
+    if json_out:
+        print(json.dumps({"ok": False, "error": message}, indent=2))
+    else:
+        print(f"Error: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def _arg_float(args, name: str, default: float | None) -> float | None:
+    val = getattr(args, name, None)
+    return default if val is None else val
+
+
 def build_listing_data(args) -> dict:
     data = {}
-    if args.file:
-        data = json.loads(Path(args.file).read_text(encoding="utf-8"))
+    if getattr(args, "file", None):
+        file_path = Path(args.file)
+        if not file_path.is_file():
+            raise ValueError(f"Listing file not found: {file_path}")
+        try:
+            loaded = json.loads(file_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Invalid JSON in listing file {file_path}: {exc}") from exc
+        if not isinstance(loaded, dict):
+            raise ValueError(f"Listing file {file_path} must contain a JSON object")
+        data = loaded
 
     # CLI flags override JSON fields if provided
     if args.title:
@@ -365,23 +781,80 @@ def build_listing_data(args) -> dict:
     return data
 
 
+def cmd_validate(args) -> None:
+    json_out = bool(getattr(args, "json_out", False))
+    try:
+        item = build_listing_data(args)
+    except ValueError as exc:
+        _emit_cli_error(str(exc), json_out=json_out, code=1)
+    base_dir = Path(args.file).resolve().parent if getattr(args, "file", None) else Path.cwd()
+    report = lint_listing(
+        item,
+        base_dir=base_dir,
+        cost_basis=_arg_float(args, "cost_basis", None),
+        shipping_cost=_arg_float(args, "shipping_cost", 0.0),
+        fee_rate=_arg_float(args, "fee_rate", DEFAULT_EBAY_FEE_RATE),
+        ad_rate_pct=_arg_float(args, "ad_rate_pct", 0.0),
+    )
+    if json_out:
+        print(json.dumps(report, indent=2))
+    else:
+        status_lbl = "PASS" if report["ok"] else "FAIL"
+        print(f"=== eBay Pre-Flight Listing Lint ({status_lbl}) ===")
+        print(f"Title: {report['title'] or '(missing)'} | SKU: {report['sku'] or '(auto)'} | Photos: {report['photo_report'].get('count', 0)}")
+        econ = report.get("economics")
+        if econ:
+            profit_bit = f" | Est. Profit: ${econ['net_profit']:.2f} (margin {econ['net_margin_pct']:.1f}%)" if econ["net_profit"] is not None else f" | Net Payout Margin: {econ['net_margin_pct']:.1f}%"
+            print(f"Price: ${econ['item_price']:.2f} | eBay Fees: ${econ['total_fees']:.2f} | Net Payout: ${econ['net_payout']:.2f}{profit_bit}")
+        for err in report["errors"]:
+            print(f"  [ERROR] {err}")
+        for warn in report["warnings"]:
+            print(f"  [WARN]  {warn}")
+        if not report["errors"] and not report["warnings"]:
+            print("  All pre-flight checks passed cleanly.")
+    if not report["ok"]:
+        raise SystemExit(1)
+
+
 def cmd_post(args) -> None:
-    item = build_listing_data(args)
+    if getattr(args, "validate", False):
+        cmd_validate(args)
+        return
+
+    json_out = bool(getattr(args, "json_out", False))
+    try:
+        item = build_listing_data(args)
+    except ValueError as exc:
+        _emit_cli_error(str(exc), json_out=json_out, code=1)
 
     # Validate required fields locally
-    missing = [k for k in ("title", "description", "price") if not item.get(k)]
+    missing = [k for k in ("title", "description", "price") if item.get(k) in (None, "")]
     if missing:
-        sys.exit(f"Error: Missing required listing field(s): {', '.join(missing)}")
+        _emit_cli_error(f"Missing required listing field(s): {', '.join(missing)}", json_out=json_out, code=1)
+
+    raw_price = item["price"]
+    try:
+        price_val = float(raw_price)
+        if isinstance(raw_price, bool) or not math.isfinite(price_val) or price_val < 0.99:
+            raise ValueError()
+    except (TypeError, ValueError):
+        _emit_cli_error(f"Price must be a finite number >= $0.99 (got {raw_price!r})", json_out=json_out, code=1)
+    item["price"] = round(price_val, 2)
+
+    qty = item.get("quantity", 1)
+    if isinstance(qty, bool) or not isinstance(qty, int) or qty < 1:
+        _emit_cli_error(f"Quantity must be a positive integer >= 1 (got {qty!r})", json_out=json_out, code=1)
 
     title = str(item["title"]).strip()
     if len(title) > 80:
-        print(f"[WARN] Title exceeds eBay's 80-char limit ({len(title)} chars); truncating cleanly.")
+        if not json_out:
+            print(f"[WARN] Title exceeds eBay's 80-char limit ({len(title)} chars); truncating cleanly.")
         title = title[:77].rstrip() + "..."
     item["title"] = title
 
     cond = str(item["condition"]).upper()
     if cond not in VALID_CONDITIONS:
-        sys.exit(f"Error: Invalid condition '{cond}'. Valid values: {sorted(VALID_CONDITIONS)}")
+        _emit_cli_error(f"Invalid condition '{cond}'. Valid values: {sorted(VALID_CONDITIONS)}", json_out=json_out, code=1)
 
     fulfillment_id = item.get("fulfillment_policy_id") or os.getenv("EBAY_FULFILLMENT_POLICY_ID", "").strip()
     payment_id = item.get("payment_policy_id") or os.getenv("EBAY_PAYMENT_POLICY_ID", "").strip()
@@ -389,13 +862,27 @@ def cmd_post(args) -> None:
     location_key = item.get("merchant_location_key") or os.getenv("EBAY_MERCHANT_LOCATION_KEY", "").strip()
     category_id = str(item.get("category_id") or "").strip()
 
+    base_dir = Path(args.file).resolve().parent if getattr(args, "file", None) else Path.cwd()
+    raw_photos = item.get("photos", [])
+    if not isinstance(raw_photos, list):
+        _emit_cli_error("'photos' must be a list of file paths or URLs", json_out=json_out, code=1)
     image_urls = []
     local_photos = []
-    for p in item.get("photos", []):
-        if str(p).startswith(("http://", "https://")):
-            image_urls.append(str(p))
+    for idx_p, p in enumerate(raw_photos):
+        if not isinstance(p, str) or not p.strip():
+            _emit_cli_error(f"Photo #{idx_p + 1} must be a non-empty string path or URL", json_out=json_out, code=1)
+        p_str = p.strip()
+        if p_str.startswith(("http://", "https://")):
+            image_urls.append(p_str)
         else:
-            local_photos.append(Path(str(p)))
+            lp = Path(p_str).expanduser()
+            if not lp.is_absolute():
+                lp = (base_dir / lp).resolve()
+            local_photos.append(lp)
+
+    raw_aspects = item.get("aspects")
+    if raw_aspects is not None and not isinstance(raw_aspects, dict):
+        _emit_cli_error("'aspects' must be a JSON object mapping aspect names to values", json_out=json_out, code=1)
 
     sku = str(item["sku"])
     inv_payload = {
@@ -413,10 +900,10 @@ def cmd_post(args) -> None:
     }
     if item.get("condition_description"):
         inv_payload["conditionDescription"] = str(item["condition_description"]).strip()
-    if item.get("aspects"):
+    if raw_aspects:
         inv_payload["product"]["aspects"] = {
-            str(k): (v if isinstance(v, list) else [str(v)])
-            for k, v in item["aspects"].items()
+            str(k): ([str(x) for x in v] if isinstance(v, list) else [str(v)])
+            for k, v in raw_aspects.items()
         }
 
     offer_payload = {
@@ -441,11 +928,58 @@ def cmd_post(args) -> None:
     }
 
     if args.dry_run:
+        try:
+            economics = calculate_ebay_fees_and_margin(
+                float(item["price"]),
+                fee_rate=_arg_float(args, "fee_rate", DEFAULT_EBAY_FEE_RATE),
+                ad_rate_pct=_arg_float(args, "ad_rate_pct", 0.0),
+                shipping_cost=_arg_float(args, "shipping_cost", 0.0),
+                cost_basis=_arg_float(args, "cost_basis", None),
+            )
+        except ValueError as exc:
+            _emit_cli_error(f"Economics calculation failed: {exc}", json_out=json_out, code=1)
+        diff_report = None
+        diff_against = getattr(args, "diff_against", None)
+        if diff_against:
+            diff_path = Path(diff_against)
+            if not diff_path.is_file():
+                _emit_cli_error(f"Diff baseline file not found: {diff_path}", json_out=json_out, code=1)
+            try:
+                base_doc = json.loads(diff_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                _emit_cli_error(f"Invalid JSON in diff baseline {diff_path}: {exc}", json_out=json_out, code=1)
+            if not isinstance(base_doc, dict):
+                _emit_cli_error(f"Diff baseline {diff_path} must contain a JSON object", json_out=json_out, code=1)
+            cand_bundle = {"inventory_item": inv_payload, "offer": offer_payload}
+            if "inventory_item" in base_doc or "offer" in base_doc:
+                diff_report = diff_listing_payloads(base_doc, cand_bundle)
+            else:
+                diff_report = diff_listing_payloads(base_doc, item)
+        if json_out:
+            out_obj = {
+                "ok": True,
+                "dry_run": True,
+                "mode": "draft" if args.draft_only else "publish",
+                "env": "sandbox" if args.sandbox else "production",
+                "sku": sku,
+                "inventory_item": inv_payload,
+                "offer": offer_payload,
+                "economics": economics,
+            }
+            if diff_report is not None:
+                out_obj["diff"] = diff_report
+            print(json.dumps(out_obj, indent=2))
+            return
         print("=== DRY RUN: VALIDATED PAYLOADS (NO API CALLS MADE) ===")
         print("\n[1] Inventory Item Payload (PUT /sell/inventory/v1/inventory_item/" + sku + "):")
         print(json.dumps(inv_payload, indent=2))
         print("\n[2] Offer Payload (POST /sell/inventory/v1/offer):")
         print(json.dumps(offer_payload, indent=2))
+        print(f"\n[3] Estimated Economics: fees=${economics['total_fees']:.2f} | net_payout=${economics['net_payout']:.2f} | margin={economics['net_margin_pct']:.1f}%")
+        if diff_report is not None:
+            print(f"\n[4] Dry-Run Diff ({diff_report['changed_count']} change(s)):")
+            for ch in diff_report["changes"]:
+                print(f"  - {ch['path']} [{ch['change']}]: {ch['before']!r} -> {ch['after']!r}")
         print(f"\nMode: {'DRAFT ONLY' if args.draft_only else 'PUBLISH LIVE'} | Env: {'SANDBOX' if args.sandbox else 'PRODUCTION'}")
         return
 
@@ -528,24 +1062,53 @@ def cmd_post(args) -> None:
         print(f"Live URL: {ep['itm_web']}/{listing_id}\n")
 
 
-def trading_api_call(call_name: str, xml_body: str, token: str, sandbox: bool = False) -> ET.Element:
+def trading_api_call(
+    call_name: str,
+    xml_body: str,
+    token: str,
+    sandbox: bool = False,
+    retries: int = 3,
+    backoff_base: float = 0.5,
+    backoff_max: float = 8.0,
+) -> ET.Element:
     ep = endpoints(sandbox)
     url = "https://api.sandbox.ebay.com/ws/api.dll" if sandbox else f"{ep['api']}/ws/api.dll"
-    req = urllib.request.Request(
-        url,
-        data=xml_body.encode("utf-8"),
-        headers={
-            "X-EBAY-API-SITEID": "0",
-            "X-EBAY-API-COMPATIBILITY-LEVEL": "1271",
-            "X-EBAY-API-CALL-NAME": call_name,
-            "X-EBAY-API-IAF-TOKEN": token,
-            "Content-Type": "text/xml; charset=utf-8",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
-    return ET.fromstring(raw)
+    attempts = max(1, int(retries) + 1)
+    for attempt in range(attempts):
+        req = urllib.request.Request(
+            url,
+            data=xml_body.encode("utf-8"),
+            headers={
+                "X-EBAY-API-SITEID": "0",
+                "X-EBAY-API-COMPATIBILITY-LEVEL": "1271",
+                "X-EBAY-API-CALL-NAME": call_name,
+                "X-EBAY-API-IAF-TOKEN": token,
+                "Content-Type": "text/xml; charset=utf-8",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+            return ET.fromstring(raw)
+        except urllib.error.HTTPError as e:
+            code = int(e.code)
+            retry_after = e.headers.get("Retry-After") if e.headers else None
+            e.close()
+            if code in RETRYABLE_HTTP_CODES and attempt + 1 < attempts:
+                delay = _retry_delay_seconds(attempt, backoff_base, backoff_max, retry_after)
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if attempt + 1 < attempts:
+                delay = _retry_delay_seconds(attempt, backoff_base, backoff_max)
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            raise
+    raise RuntimeError(f"Unreachable retry exhaustion for Trading API {call_name}")
 
 
 def _build_offer_put_payload(managed_offer: dict, price: float) -> dict:
@@ -632,6 +1195,8 @@ def revise_listing_price(token: str, item_id: str, new_price: float, sandbox: bo
     """Revises a live listing's price via Sell Inventory API (if SKU-managed) or Trading API."""
     if not re.fullmatch(r"\d{6,20}", str(item_id)):
         raise ValueError(f"Invalid eBay ItemID: {item_id}")
+    if isinstance(new_price, bool) or not math.isfinite(float(new_price)):
+        raise ValueError("Price must be a finite number")
     price_val = round(float(new_price), 2)
     if price_val < 0.99:
         raise ValueError("Price must be at least $0.99")
@@ -703,35 +1268,97 @@ def cmd_revise_price(args) -> None:
 
 
 def cmd_auto_drop(args) -> None:
+    json_out = bool(getattr(args, "json_out", False))
     state_path = Path(args.state_file)
-    state = json.loads(state_path.read_text(encoding="utf-8"))
-    pct = float(state.get("drop_pct", 0.05))
+    if not state_path.is_file():
+        _emit_cli_error(f"State file not found: {state_path}", json_out=json_out, code=1)
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        _emit_cli_error(f"Invalid JSON in state file {state_path}: {exc}", json_out=json_out, code=1)
+    if not isinstance(state, dict):
+        _emit_cli_error(f"State file {state_path} must contain a JSON object", json_out=json_out, code=1)
+    raw_pct = state.get("drop_pct", 0.05)
+    try:
+        if isinstance(raw_pct, bool):
+            raise ValueError()
+        pct = float(raw_pct)
+        if not math.isfinite(pct) or pct < 0.0 or pct >= 1.0:
+            raise ValueError()
+    except (TypeError, ValueError):
+        _emit_cli_error(f"Invalid drop_pct in state file: {raw_pct!r} (must be finite in [0.0, 1.0))", json_out=json_out, code=1)
     round_whole = bool(state.get("round_to_whole_dollar", False))
     token = None if not args.apply else refresh_access_token(args.sandbox)
 
-    changed = False
-    for it in state.get("items", []):
-        if not it.get("active", True):
-            continue
-        cur = float(it["current_price"])
-        floor_px = float(it.get("min_floor_price", 1.0))
-        raw_next = cur * (1.0 - pct)
-        nxt = float(round(raw_next)) if round_whole else round(raw_next, 2)
-        nxt = max(floor_px, nxt)
-        if nxt >= cur:
-            print(f"[SKIP] {it.get('ebay_id')} ({it.get('name')}): at floor ${cur:.2f}")
-            continue
-        if not args.apply:
-            print(f"[DRY-RUN] {it.get('ebay_id')} ({it.get('name')}): ${cur:.2f} -> ${nxt:.2f}")
-            continue
-        mode = revise_listing_price(token, str(it["ebay_id"]), nxt, sandbox=args.sandbox)
-        it["current_price"] = nxt
-        changed = True
-        print(f"[DROPPED] {it.get('ebay_id')} ({it.get('name')}): ${cur:.2f} -> ${nxt:.2f} ({mode})")
+    raw_items = state.get("items", [])
+    if not isinstance(raw_items, list):
+        _emit_cli_error("State file 'items' must be a JSON list", json_out=json_out, code=1)
 
-    if args.apply and changed:
-        state["last_drop_date"] = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    changed = False
+    diffs: list[dict] = []
+    try:
+        for idx, it in enumerate(raw_items):
+            if not isinstance(it, dict):
+                _emit_cli_error(f"State item #{idx + 1} must be an object", json_out=json_out, code=1)
+            if not it.get("active", True):
+                continue
+            try:
+                raw_cur = it["current_price"]
+                raw_floor = it.get("min_floor_price", 1.0)
+                if isinstance(raw_cur, bool) or isinstance(raw_floor, bool):
+                    raise ValueError("price values must be numeric, not boolean")
+                cur = float(raw_cur)
+                floor_px = float(raw_floor)
+                if not math.isfinite(cur) or cur < 0 or not math.isfinite(floor_px) or floor_px < 0:
+                    raise ValueError("price values must be finite and non-negative")
+            except (KeyError, TypeError, ValueError) as exc:
+                _emit_cli_error(f"Invalid price in state item #{idx + 1}: {exc}", json_out=json_out, code=1)
+            raw_next = cur * (1.0 - pct)
+            nxt = float(round(raw_next)) if round_whole else round(raw_next, 2)
+            nxt = max(floor_px, nxt)
+            econ_before = calculate_ebay_fees_and_margin(cur)
+            econ_after = calculate_ebay_fees_and_margin(nxt)
+            entry = {
+                "ebay_id": str(it.get("ebay_id") or ""),
+                "name": str(it.get("name") or ""),
+                "current_price": cur,
+                "next_price": nxt,
+                "delta": round(nxt - cur, 2),
+                "min_floor_price": floor_px,
+                "net_payout_before": econ_before["net_payout"],
+                "net_payout_after": econ_after["net_payout"],
+                "action": "skip_floor" if nxt >= cur else ("apply" if args.apply else "dry_run"),
+            }
+            if nxt >= cur:
+                diffs.append(entry)
+                if not json_out:
+                    print(f"[SKIP] {it.get('ebay_id')} ({it.get('name')}): at floor ${cur:.2f}")
+                continue
+            if not args.apply:
+                diffs.append(entry)
+                if not json_out:
+                    print(f"[DRY-RUN] {it.get('ebay_id')} ({it.get('name')}): ${cur:.2f} -> ${nxt:.2f} (net ${econ_before['net_payout']:.2f} -> ${econ_after['net_payout']:.2f})")
+                continue
+            mode = revise_listing_price(token, str(it["ebay_id"]), nxt, sandbox=args.sandbox)
+            it["current_price"] = nxt
+            entry["mode"] = mode
+            diffs.append(entry)
+            changed = True
+            if not json_out:
+                print(f"[DROPPED] {it.get('ebay_id')} ({it.get('name')}): ${cur:.2f} -> ${nxt:.2f} ({mode})")
+    finally:
+        if args.apply and changed:
+            state["last_drop_date"] = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            tmp_path = state_path.with_name(f".{state_path.name}.tmp.{os.getpid()}")
+            try:
+                tmp_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+                os.replace(tmp_path, state_path)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+
+    if json_out:
+        print(json.dumps({"ok": True, "applied": bool(args.apply), "drop_pct": pct, "items": diffs}, indent=2))
 
 
 def _extract_ebayimg_hash(url: str) -> str | None:
@@ -766,42 +1393,59 @@ def _extract_ebayimg_hash(url: str) -> str | None:
 
 
 def _detect_image_dims(data: bytes) -> tuple[str | None, int, int]:
-    if len(data) < 24:
+    if len(data) < 10:
         return None, 0, 0
     if data[:8] == b"\x89PNG\r\n\x1a\n":
+        if len(data) < 24 or data[12:16] != b"IHDR":
+            return None, 0, 0
         w, h = struct.unpack(">II", data[16:24])
-        return "png", w, h
+        return ("png", w, h) if (w > 0 and h > 0) else (None, 0, 0)
     if data[:6] in (b"GIF87a", b"GIF89a"):
         w, h = struct.unpack("<HH", data[6:10])
-        return "gif", w, h
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "webp", 500, 500
+        return ("gif", w, h) if (w > 0 and h > 0) else (None, 0, 0)
+    if len(data) >= 25 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        chunk = data[12:16]
+        if chunk == b"VP8X" and len(data) >= 30:
+            w = 1 + int.from_bytes(data[24:27], "little")
+            h = 1 + int.from_bytes(data[27:30], "little")
+            return ("webp", w, h) if (w > 0 and h > 0) else (None, 0, 0)
+        if chunk == b"VP8 " and len(data) >= 30 and data[23:26] == b"\x9d\x01\x2a":
+            raw_w, raw_h = struct.unpack("<HH", data[26:30])
+            w, h = raw_w & 0x3FFF, raw_h & 0x3FFF
+            return ("webp", w, h) if (w > 0 and h > 0) else (None, 0, 0)
+        if chunk == b"VP8L" and len(data) >= 25 and data[20] == 0x2F:
+            bits = struct.unpack("<I", data[21:25])[0]
+            w = (bits & 0x3FFF) + 1
+            h = ((bits >> 14) & 0x3FFF) + 1
+            return ("webp", w, h) if (w > 0 and h > 0) else (None, 0, 0)
+        return None, 0, 0
     if data[:2] == b"\xff\xd8":
         i, n = 2, len(data)
-        while i + 4 < n:
+        while i + 2 <= n:
             if data[i] != 0xFF:
-                i += 1
-                continue
+                return None, 0, 0
             while i < n and data[i] == 0xFF:
                 i += 1
             if i >= n:
                 break
             marker = data[i]
             i += 1
-            if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+            if marker == 0xDA or marker == 0xD9:
+                break
+            if marker in (0xD8, 0x01) or (0xD0 <= marker <= 0xD7):
                 continue
             if i + 2 > n:
                 break
             seglen = struct.unpack(">H", data[i : i + 2])[0]
+            if seglen < 2 or i + seglen > n:
+                break
             if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
                 if i + 7 <= n:
                     h, w = struct.unpack(">HH", data[i + 3 : i + 7])
-                    return "jpg", w, h
-                break
-            if seglen < 2:
+                    return ("jpg", w, h) if (w > 0 and h > 0) else (None, 0, 0)
                 break
             i += seglen
-        return "jpg", 500, 500
+        return None, 0, 0
     return None, 0, 0
 
 
@@ -1259,7 +1903,18 @@ def cmd_resell(args) -> None:
 
     desc_html = (item_dir / "description.html").read_text(encoding="utf-8") if (item_dir / "description.html").is_file() else f"<p>{html_mod.escape(meta.get('title', ''))}</p>"
     orig_price = meta.get("purchase_price") or meta.get("total_paid") or 25.0
-    price = float(args.price) if args.price is not None else float(orig_price)
+    raw_price = args.price if args.price is not None else orig_price
+    try:
+        if isinstance(raw_price, bool):
+            raise ValueError("price must be numeric, not boolean")
+        price = float(raw_price)
+        if not math.isfinite(price) or price < 0.99:
+            raise ValueError("price must be a finite number >= $0.99")
+    except (TypeError, ValueError) as exc:
+        sys.exit(f"Error: Invalid resale price {raw_price!r}: {exc}")
+    qty = int(args.quantity) if args.quantity is not None else 1
+    if qty < 1:
+        sys.exit(f"Error: Quantity must be >= 1 (got {qty})")
     cond = (args.condition or meta.get("condition") or "USED_EXCELLENT").upper()
     if cond == "NEW" and not args.condition:
         cond = "USED_EXCELLENT"
@@ -1267,12 +1922,12 @@ def cmd_resell(args) -> None:
     listing_payload = {
         "title": (args.title or meta.get("title") or "")[:80],
         "description": desc_html,
-        "price": round(max(1.0, price), 2),
+        "price": round(price, 2),
         "condition": cond,
         "condition_description": args.condition_description or meta.get("condition_description") or "",
         "category_id": args.category_id or meta.get("category_id") or "",
         "sku": args.sku or f"RESELL-{str(meta.get('item_id') or '')[-10:]}-{uuid.uuid4().hex[:6].upper()}",
-        "quantity": int(args.quantity or 1),
+        "quantity": qty,
         "aspects": meta.get("aspects") or {},
         "photos": local_photos or list(meta.get("cdn_image_urls") or [])[:12],
     }
@@ -1300,12 +1955,37 @@ def cmd_resell(args) -> None:
             tmp_json.unlink()
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Cross-post listings to eBay via official Sell Inventory + Media REST APIs")
     parser.add_argument("--env-file", default=".env", help="Path to .env file (default: .env)")
     parser.add_argument("--sandbox", action="store_true", help="Use eBay Sandbox endpoints instead of Production")
+    parser.add_argument("--validate", action="store_true", help="Run offline pre-flight listing linter (pair with --file)")
+    parser.add_argument("--file", default=None, help="Listing JSON file when using top-level --validate")
+    parser.add_argument("--json", dest="json_out", action="store_true", help="Emit structured JSON output")
+    parser.add_argument("--cost-basis", type=float, default=None, help="Optional item cost basis (USD) for net-margin calculation")
+    parser.add_argument("--shipping-cost", type=float, default=0.0, help="Optional seller shipping cost (USD) for net-margin calculation")
+    parser.add_argument("--fee-rate", type=float, default=DEFAULT_EBAY_FEE_RATE, help="Estimated eBay Final Value Fee rate (default: 0.1325)")
+    parser.add_argument("--ad-rate-pct", type=float, default=0.0, help="Optional promoted listing ad rate percentage")
+    parser.add_argument("--version", action="version", version=f"ebay-crossposter {VERSION}")
 
-    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub = parser.add_subparsers(dest="cmd", required=False)
+
+    p_val = sub.add_parser("validate", help="Run offline pre-flight listing linter, photo validation, and fee/margin preview")
+    p_val.add_argument("--file", default=argparse.SUPPRESS, help="Path to listing JSON file (see listing.example.json)")
+    p_val.add_argument("--title", help="Listing title (max 80 chars)")
+    p_val.add_argument("--description", help="Listing description text or HTML")
+    p_val.add_argument("--price", type=float, help="Fixed price (USD)")
+    p_val.add_argument("--condition", help="eBay condition enum (e.g., USED_EXCELLENT, NEW)")
+    p_val.add_argument("--category-id", help="eBay categoryId")
+    p_val.add_argument("--sku", help="Custom SKU")
+    p_val.add_argument("--quantity", type=int, help="Available quantity (default: 1)")
+    p_val.add_argument("--photos", nargs="+", help="Local image file paths or HTTPS URLs")
+    p_val.add_argument("--cost-basis", type=float, default=argparse.SUPPRESS)
+    p_val.add_argument("--shipping-cost", type=float, default=argparse.SUPPRESS)
+    p_val.add_argument("--fee-rate", type=float, default=argparse.SUPPRESS)
+    p_val.add_argument("--ad-rate-pct", type=float, default=argparse.SUPPRESS)
+    p_val.add_argument("--json", dest="json_out", action="store_true", default=argparse.SUPPRESS)
+    p_val.set_defaults(func=cmd_validate)
 
     p_auth = sub.add_parser("auth-url", help="Print eBay OAuth2 user consent URL")
     p_auth.add_argument("--client-id")
@@ -1334,7 +2014,7 @@ def main() -> None:
     p_cat.set_defaults(func=cmd_suggest_category)
 
     p_post = sub.add_parser("post", help="Upload photos and create/publish an eBay listing")
-    p_post.add_argument("--file", help="Path to listing JSON file (see listing.example.json)")
+    p_post.add_argument("--file", default=argparse.SUPPRESS, help="Path to listing JSON file (see listing.example.json)")
     p_post.add_argument("--title", help="Listing title (max 80 chars)")
     p_post.add_argument("--description", help="Listing description text or HTML")
     p_post.add_argument("--price", type=float, help="Fixed price (USD)")
@@ -1345,6 +2025,13 @@ def main() -> None:
     p_post.add_argument("--photos", nargs="+", help="Local image file paths or HTTPS URLs")
     p_post.add_argument("--draft-only", action="store_true", help="Create staged offer without publishing live")
     p_post.add_argument("--dry-run", action="store_true", help="Validate & print JSON payloads without calling eBay")
+    p_post.add_argument("--validate", action="store_true", default=argparse.SUPPRESS, help="Run offline pre-flight linter and exit")
+    p_post.add_argument("--diff-against", default=None, help="Optional baseline JSON file to diff against during --dry-run")
+    p_post.add_argument("--cost-basis", type=float, default=argparse.SUPPRESS)
+    p_post.add_argument("--shipping-cost", type=float, default=argparse.SUPPRESS)
+    p_post.add_argument("--fee-rate", type=float, default=argparse.SUPPRESS)
+    p_post.add_argument("--ad-rate-pct", type=float, default=argparse.SUPPRESS)
+    p_post.add_argument("--json", dest="json_out", action="store_true", default=argparse.SUPPRESS)
     p_post.set_defaults(func=cmd_post)
 
     p_list = sub.add_parser("list", help="List active eBay listings with Inventory/Trading API mode")
@@ -1358,6 +2045,7 @@ def main() -> None:
     p_drop = sub.add_parser("auto-drop", help="Run scheduled percentage price drops from a state JSON file")
     p_drop.add_argument("--state-file", required=True, help="Path to price drop state JSON (see price_drop.example.json)")
     p_drop.add_argument("--apply", action="store_true", help="Apply live price revisions (default: dry-run)")
+    p_drop.add_argument("--json", dest="json_out", action="store_true", default=argparse.SUPPRESS)
     p_drop.set_defaults(func=cmd_auto_drop)
 
     p_arch = sub.add_parser("archive-purchases", help="Download purchased eBay items, specifics, descriptions, and full-res images locally")
@@ -1382,8 +2070,19 @@ def main() -> None:
     p_resell.add_argument("--dry-run", action="store_true", help="Print validated resale payloads without calling eBay")
     p_resell.set_defaults(func=cmd_resell)
 
-    args = parser.parse_args()
-    load_dotenv(Path(args.env_file))
+    args = parser.parse_args(argv)
+    if args.validate and not args.cmd:
+        for attr in ("title", "description", "price", "condition", "category_id", "sku", "quantity", "photos"):
+            if not hasattr(args, attr):
+                setattr(args, attr, None)
+        cmd_validate(args)
+        return
+    if not args.cmd:
+        parser.print_help()
+        raise SystemExit(2)
+
+    if args.cmd not in ("validate",) and not getattr(args, "validate", False):
+        load_dotenv(Path(args.env_file))
     if not args.sandbox and os.getenv("EBAY_ENV", "production").lower() == "sandbox":
         args.sandbox = True
     args.func(args)
